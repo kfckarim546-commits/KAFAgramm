@@ -1,0 +1,965 @@
+diff --git a/TMessagesProj/src/main/java/org/kafgram/KafConfig.java b/TMessagesProj/src/main/java/org/kafgram/KafConfig.java
+new file mode 100644
+index 0000000..9ad5914
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/kafgram/KafConfig.java
+@@ -0,0 +1,81 @@
++package org.kafgram;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * Kafgram's own settings storage. Everything is kept in a separate SharedPreferences file ("kafgram_config"),
++ * so it never mixes with Telegram's own preferences. Features read values through typed accessors and subscribe
++ * to changes with {@link #addListener(Listener)}.
++ */
++public final class KafConfig {
++
++    public interface Listener {
++        void onKafConfigChanged(String key);
++    }
++
++    private static final String PREFS_NAME = "kafgram_config";
++
++    private static SharedPreferences prefs;
++    private static final List<Listener> listeners = new ArrayList<>();
++
++    private KafConfig() {
++    }
++
++    static void init(Context context) {
++        if (prefs == null) {
++            prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
++        }
++    }
++
++    public static boolean getBoolean(String key, boolean def) {
++        return prefs == null ? def : prefs.getBoolean(key, def);
++    }
++
++    public static int getInt(String key, int def) {
++        return prefs == null ? def : prefs.getInt(key, def);
++    }
++
++    public static void setBoolean(String key, boolean value) {
++        if (prefs == null) {
++            return;
++        }
++        prefs.edit().putBoolean(key, value).apply();
++        notifyChanged(key);
++    }
++
++    public static void setInt(String key, int value) {
++        if (prefs == null) {
++            return;
++        }
++        prefs.edit().putInt(key, value).apply();
++        notifyChanged(key);
++    }
++
++    public static void addListener(Listener listener) {
++        synchronized (listeners) {
++            if (!listeners.contains(listener)) {
++                listeners.add(listener);
++            }
++        }
++    }
++
++    public static void removeListener(Listener listener) {
++        synchronized (listeners) {
++            listeners.remove(listener);
++        }
++    }
++
++    private static void notifyChanged(String key) {
++        final List<Listener> copy;
++        synchronized (listeners) {
++            copy = new ArrayList<>(listeners);
++        }
++        for (int i = 0; i < copy.size(); i++) {
++            copy.get(i).onKafConfigChanged(key);
++        }
++    }
++}
+diff --git a/TMessagesProj/src/main/java/org/kafgram/KafFeature.java b/TMessagesProj/src/main/java/org/kafgram/KafFeature.java
+new file mode 100644
+index 0000000..b40b19b
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/kafgram/KafFeature.java
+@@ -0,0 +1,26 @@
++package org.kafgram;
++
++import android.content.Context;
++
++import org.telegram.ui.Components.UItem;
++
++import java.util.ArrayList;
++
++/**
++ * A Kafgram feature: a self-contained module that can be switched on and off and that describes its own
++ * section in "Kafgram settings". Register new features in {@link KafFeatures}.
++ */
++public interface KafFeature {
++
++    /** Stable id, used as the key prefix in {@link KafConfig}. */
++    String id();
++
++    /** Called once on application start, before any UI exists. */
++    void onApplicationCreate(Context applicationContext);
++
++    /** Adds this feature's rows to the Kafgram settings list. */
++    void fillSettings(ArrayList<UItem> items, KafSettingsHost host);
++
++    /** Handles a click on one of the rows added by {@link #fillSettings}. Returns true when the click was consumed. */
++    boolean onSettingClick(UItem item);
++}
+diff --git a/TMessagesProj/src/main/java/org/kafgram/KafFeatures.java b/TMessagesProj/src/main/java/org/kafgram/KafFeatures.java
+new file mode 100644
+index 0000000..5731b1c
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/kafgram/KafFeatures.java
+@@ -0,0 +1,31 @@
++package org.kafgram;
++
++import org.kafgram.features.liquidglass.LiquidGlassFeature;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++
++/**
++ * The registry of Kafgram features. To add a feature: implement {@link KafFeature} in
++ * org.kafgram.features.&lt;name&gt; and add one line to {@link #registerAll()}. To disable a feature at build time,
++ * remove its line; nothing else in the app refers to features directly.
++ */
++public final class KafFeatures {
++
++    private static final List<KafFeature> features = new ArrayList<>();
++
++    private KafFeatures() {
++    }
++
++    static void registerAll() {
++        if (!features.isEmpty()) {
++            return;
++        }
++        features.add(LiquidGlassFeature.INSTANCE);
++    }
++
++    public static List<KafFeature> all() {
++        return Collections.unmodifiableList(features);
++    }
++}
+diff --git a/TMessagesProj/src/main/java/org/kafgram/KafHooks.java b/TMessagesProj/src/main/java/org/kafgram/KafHooks.java
+new file mode 100644
+index 0000000..f17b0fd
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/kafgram/KafHooks.java
+@@ -0,0 +1,83 @@
++package org.kafgram;
++
++import android.graphics.Color;
++
++/**
++ * Hooks called from Telegram's glass engine. Each hook is a cheap pure function over cached values (they run while
++ * drawing), so a feature updates the cached values when its settings change and never does work here.
++ * With every value at its default each hook returns its input unchanged.
++ */
++public final class KafHooks {
++
++    private static volatile float refractionScale = 1f;
++    private static volatile float thicknessScale = 1f;
++    private static volatile float tintScale = 1f;
++    private static volatile float highlightScale = 1f;
++    private static volatile float blurScale = 1f;
++    private static volatile float radiusScale = 1f;
++    private static volatile int blurGeneration;
++
++    private KafHooks() {
++    }
++
++    /* Called by the liquid glass feature when its settings change */
++
++    public static void setGlassScales(float refraction, float thickness, float tint, float highlight, float blur, float radius) {
++        refractionScale = refraction;
++        thicknessScale = thickness;
++        tintScale = tint;
++        highlightScale = highlight;
++        if (blurScale != blur) {
++            blurScale = blur;
++            blurGeneration++;
++        }
++        radiusScale = radius;
++    }
++
++    /* Called by Telegram's code */
++
++    /** The strength of the refraction of the lens (the shader's refract_intensity). */
++    public static float glassRefraction(float original) {
++        return original * refractionScale;
++    }
++
++    /** The thickness of the lens' edge in pixels. */
++    public static int glassThickness(int originalPx) {
++        return Math.max(1, Math.round(originalPx * thicknessScale));
++    }
++
++    /** The tint of the glass plate: how much of the plate color covers the blurred background. */
++    public static int glassTint(int color) {
++        return scaleAlpha(color, tintScale);
++    }
++
++    /** The light rim along the edges (the specular highlight). */
++    public static int glassHighlight(int color) {
++        return scaleAlpha(color, highlightScale);
++    }
++
++    /** The multiplier of the blur radius of the glass sources. */
++    public static float glassBlurScale() {
++        return blurScale;
++    }
++
++    /** Changes when {@link #glassBlurScale()} does, so a source knows to build its blur again. */
++    public static int glassBlurGeneration() {
++        return blurGeneration;
++    }
++
++    /** The multiplier of the corner radius of the glass shapes, applied when a shape gets its radius. */
++    public static float glassRadius(float original) {
++        return original * radiusScale;
++    }
++
++    private static int scaleAlpha(int color, float scale) {
++        final int a = Color.alpha(color);
++        if (a == 0 || a == 255 || scale == 1f) {
++            // fully clear and fully opaque colors keep their meaning for the engine (no tint / no see-through)
++            return color;
++        }
++        final int scaled = Math.max(1, Math.min(254, Math.round(a * scale)));
++        return (color & 0x00FFFFFF) | (scaled << 24);
++    }
++}
+diff --git a/TMessagesProj/src/main/java/org/kafgram/KafSecrets.java b/TMessagesProj/src/main/java/org/kafgram/KafSecrets.java
+new file mode 100644
+index 0000000..a72c755
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/kafgram/KafSecrets.java
+@@ -0,0 +1,23 @@
++package org.kafgram;
++
++/**
++ * The single place for the values you must replace before publishing Kafgram.
++ *
++ * API_ID / API_HASH: create your own application at https://my.telegram.org/apps and put the values here.
++ * The pair below is the public development pair shipped with the Telegram source; Telegram's API terms require
++ * every published client to use its own pair.
++ *
++ * Other things to replace (not in code):
++ *  - release.keystore: TMessagesProj/config/release.keystore, passwords in gradle.properties;
++ *  - google-services.json: TMessagesProj_App/google-services.json (Firebase project for your applicationId);
++ *  - launcher icons: TMessagesProj_App/src/main/res/mipmap-* and drawable-* (ic_launcher*, ic_launcher_foreground*);
++ *  - applicationId: APP_PACKAGE in gradle.properties (set to org.kafgram.messenger).
++ */
++public final class KafSecrets {
++
++    public static final int API_ID = 4;
++    public static final String API_HASH = "014b35b6184100b085b0d0572f9b5103";
++
++    private KafSecrets() {
++    }
++}
+diff --git a/TMessagesProj/src/main/java/org/kafgram/KafSettingsHost.java b/TMessagesProj/src/main/java/org/kafgram/KafSettingsHost.java
+new file mode 100644
+index 0000000..77fb9c2
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/kafgram/KafSettingsHost.java
+@@ -0,0 +1,8 @@
++package org.kafgram;
++
++/** What the settings screen offers to a feature while it builds its rows. */
++public interface KafSettingsHost {
++
++    /** Rebuilds the list (after a toggle changed which rows are visible). */
++    void refresh();
++}
+diff --git a/TMessagesProj/src/main/java/org/kafgram/KafgramCore.java b/TMessagesProj/src/main/java/org/kafgram/KafgramCore.java
+new file mode 100644
+index 0000000..9eeb1c4
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/kafgram/KafgramCore.java
+@@ -0,0 +1,33 @@
++package org.kafgram;
++
++import android.content.Context;
++
++/**
++ * Entry point of the Kafgram layer. The only calls from Telegram's code into Kafgram are:
++ * <ul>
++ * <li>{@link #init(Context)} from ApplicationLoader.onCreate;</li>
++ * <li>{@link org.kafgram.ui.KafgramSettingsActivity} opened from SettingsActivity;</li>
++ * <li>the hooks in {@link KafHooks} from the glass engine.</li>
++ * </ul>
++ */
++public final class KafgramCore {
++
++    public static final String APP_NAME = "Kafgram";
++
++    private static boolean initialized;
++
++    private KafgramCore() {
++    }
++
++    public static synchronized void init(Context applicationContext) {
++        if (initialized || applicationContext == null) {
++            return;
++        }
++        initialized = true;
++        KafConfig.init(applicationContext);
++        KafFeatures.registerAll();
++        for (KafFeature feature : KafFeatures.all()) {
++            feature.onApplicationCreate(applicationContext);
++        }
++    }
++}
+diff --git a/TMessagesProj/src/main/java/org/kafgram/features/liquidglass/LiquidGlassFeature.java b/TMessagesProj/src/main/java/org/kafgram/features/liquidglass/LiquidGlassFeature.java
+new file mode 100644
+index 0000000..1b4352f
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/kafgram/features/liquidglass/LiquidGlassFeature.java
+@@ -0,0 +1,162 @@
++package org.kafgram.features.liquidglass;
++
++import static org.telegram.messenger.LocaleController.getString;
++
++import android.content.Context;
++import android.os.Build;
++
++import org.kafgram.KafConfig;
++import org.kafgram.KafFeature;
++import org.kafgram.KafHooks;
++import org.kafgram.KafSettingsHost;
++import org.telegram.messenger.LiteMode;
++import org.telegram.messenger.R;
++import org.telegram.ui.Components.UItem;
++import org.telegram.utils.glass.GlassEngine;
++
++import java.util.ArrayList;
++import java.util.Locale;
++
++/**
++ * "Liquid Glass" tuning. Telegram already contains the glass engine (blur, lens refraction shader on Android 13+, rim);
++ * this feature switches it on and off from Kafgram settings and drives six live parameters through {@link KafHooks}.
++ * Each parameter is a "level" (an index into a table of percentages); level {@code DEFAULT_*} means "as Telegram draws it".
++ */
++public final class LiquidGlassFeature implements KafFeature {
++
++    public static final LiquidGlassFeature INSTANCE = new LiquidGlassFeature();
++
++    private static final String KEY_REFRACTION = "glass_refraction";
++    private static final String KEY_LENS = "glass_lens";
++    private static final String KEY_TINT = "glass_tint";
++    private static final String KEY_HIGHLIGHT = "glass_highlight";
++    private static final String KEY_BLUR = "glass_blur";
++    private static final String KEY_RADIUS = "glass_radius";
++
++    /** Percentages for refraction, lens thickness and corner radius: steps are coarse on purpose (the shader ignores tiny changes). */
++    private static final int[] WIDE = {50, 75, 100, 125, 150, 175, 200};
++    private static final int DEFAULT_WIDE = 2;
++
++    /** Percentages for the plate tint, the highlight and the blur. */
++    private static final int[] FINE = {20, 40, 60, 80, 100, 120, 140, 160, 180};
++    private static final int DEFAULT_FINE = 4;
++
++    private static final int ID_ENABLED = 9101;
++    private static final int ID_RESET = 9102;
++
++    private KafSettingsHost host;
++
++    private LiquidGlassFeature() {
++    }
++
++    @Override
++    public String id() {
++        return "liquidglass";
++    }
++
++    @Override
++    public void onApplicationCreate(Context applicationContext) {
++        applyScales();
++    }
++
++    @Override
++    public void fillSettings(ArrayList<UItem> items, KafSettingsHost host) {
++        this.host = host;
++
++        items.add(UItem.asHeader(getString(R.string.KafGlassHeader)));
++        items.add(UItem.asCheck(ID_ENABLED, getString(R.string.KafGlassEnable)).setChecked(LiteMode.isEnabled(LiteMode.FLAG_LIQUID_GLASS)));
++        items.add(UItem.asShadow(Build.VERSION.SDK_INT >= 33
++            ? getString(R.string.KafGlassEnableInfo)
++            : getString(R.string.KafGlassNeedsAndroid13)));
++
++        items.add(UItem.asHeader(getString(R.string.KafGlassRefraction)));
++        items.add(slider(KEY_REFRACTION, WIDE, DEFAULT_WIDE));
++        items.add(UItem.asShadow(null));
++
++        items.add(UItem.asHeader(getString(R.string.KafGlassLens)));
++        items.add(slider(KEY_LENS, WIDE, DEFAULT_WIDE));
++        items.add(UItem.asShadow(null));
++
++        items.add(UItem.asHeader(getString(R.string.KafGlassTint)));
++        items.add(slider(KEY_TINT, FINE, DEFAULT_FINE));
++        items.add(UItem.asShadow(getString(R.string.KafGlassTintInfo)));
++
++        items.add(UItem.asHeader(getString(R.string.KafGlassHighlight)));
++        items.add(slider(KEY_HIGHLIGHT, FINE, DEFAULT_FINE));
++        items.add(UItem.asShadow(null));
++
++        items.add(UItem.asHeader(getString(R.string.KafGlassBlur)));
++        items.add(slider(KEY_BLUR, FINE, DEFAULT_FINE));
++        items.add(UItem.asShadow(null));
++
++        items.add(UItem.asHeader(getString(R.string.KafGlassRadius)));
++        items.add(slider(KEY_RADIUS, WIDE, DEFAULT_WIDE));
++        items.add(UItem.asShadow(getString(R.string.KafGlassRadiusInfo)));
++
++        items.add(UItem.asButton(ID_RESET, getString(R.string.KafGlassReset)));
++        items.add(UItem.asShadow(null));
++    }
++
++    @Override
++    public boolean onSettingClick(UItem item) {
++        switch (item.id) {
++            case ID_ENABLED:
++                LiteMode.toggleFlag(LiteMode.FLAG_LIQUID_GLASS);
++                refreshHost();
++                return true;
++            case ID_RESET:
++                KafConfig.setInt(KEY_REFRACTION, DEFAULT_WIDE);
++                KafConfig.setInt(KEY_LENS, DEFAULT_WIDE);
++                KafConfig.setInt(KEY_TINT, DEFAULT_FINE);
++                KafConfig.setInt(KEY_HIGHLIGHT, DEFAULT_FINE);
++                KafConfig.setInt(KEY_BLUR, DEFAULT_FINE);
++                KafConfig.setInt(KEY_RADIUS, DEFAULT_WIDE);
++                applyScales();
++                GlassEngine.invalidateGlassSettings();
++                refreshHost();
++                return true;
++            default:
++                return false;
++        }
++    }
++
++    private void refreshHost() {
++        if (host != null) {
++            host.refresh();
++        }
++    }
++
++    private UItem slider(String key, int[] table, int defaultLevel) {
++        final int level = clamp(KafConfig.getInt(key, defaultLevel), table.length);
++        return UItem.asIntSlideView(
++            0,
++            0, level, table.length - 1,
++            val -> String.format(Locale.US, "%d%%", table[clamp(val, table.length)]),
++            val -> {
++                KafConfig.setInt(key, clamp(val, table.length));
++                applyScales();
++                GlassEngine.invalidateGlassSettings();
++            }
++        );
++    }
++
++    /** Recomputes the cached multipliers that the hooks read while drawing. */
++    private static void applyScales() {
++        KafHooks.setGlassScales(
++            percent(KEY_REFRACTION, WIDE, DEFAULT_WIDE),
++            percent(KEY_LENS, WIDE, DEFAULT_WIDE),
++            percent(KEY_TINT, FINE, DEFAULT_FINE),
++            percent(KEY_HIGHLIGHT, FINE, DEFAULT_FINE),
++            percent(KEY_BLUR, FINE, DEFAULT_FINE),
++            percent(KEY_RADIUS, WIDE, DEFAULT_WIDE)
++        );
++    }
++
++    private static float percent(String key, int[] table, int defaultLevel) {
++        return table[clamp(KafConfig.getInt(key, defaultLevel), table.length)] / 100f;
++    }
++
++    private static int clamp(int level, int size) {
++        return Math.max(0, Math.min(size - 1, level));
++    }
++}
+diff --git a/TMessagesProj/src/main/java/org/kafgram/ui/KafgramSettingsActivity.java b/TMessagesProj/src/main/java/org/kafgram/ui/KafgramSettingsActivity.java
+new file mode 100644
+index 0000000..c638ad7
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/kafgram/ui/KafgramSettingsActivity.java
+@@ -0,0 +1,83 @@
++package org.kafgram.ui;
++
++import static org.telegram.messenger.LocaleController.getString;
++
++import android.content.Context;
++import android.view.View;
++
++import org.kafgram.KafFeature;
++import org.kafgram.KafFeatures;
++import org.kafgram.KafSettingsHost;
++import org.telegram.messenger.R;
++import org.telegram.ui.Components.RecyclerListView;
++import org.telegram.ui.Components.UItem;
++import org.telegram.ui.Components.UniversalAdapter;
++import org.telegram.ui.Components.UniversalFragment;
++
++import java.util.ArrayList;
++
++/**
++ * "Kafgram settings": one list where every registered {@link KafFeature} adds its own section.
++ * Nothing here knows about a particular feature.
++ */
++public class KafgramSettingsActivity extends UniversalFragment implements KafSettingsHost {
++
++    @Override
++    protected boolean useSimpleActionBar() {
++        return true;
++    }
++
++    @Override
++    public View createView(Context context) {
++        setHasOwnBackground(true);
++        fragmentView = super.createView(context);
++        listView.setSections();
++        listView.setSectionsDrawBackground(true);
++        return fragmentView;
++    }
++
++    @Override
++    protected RecyclerListView getListViewForSimpleGlass() {
++        return listView;
++    }
++
++    @Override
++    public boolean isSupportEdgeToEdge() {
++        return true;
++    }
++
++    @Override
++    protected CharSequence getTitle() {
++        return getString(R.string.KafgramSettings);
++    }
++
++    @Override
++    protected void fillItems(ArrayList<UItem> items, UniversalAdapter adapter) {
++        for (KafFeature feature : KafFeatures.all()) {
++            feature.fillSettings(items, this);
++        }
++        items.add(UItem.asShadow(getString(R.string.KafgramSettingsInfo)));
++    }
++
++    @Override
++    protected void onClick(UItem item, View view, int position, float x, float y) {
++        for (KafFeature feature : KafFeatures.all()) {
++            if (feature.onSettingClick(item)) {
++                refresh();
++                return;
++            }
++        }
++    }
++
++    @Override
++    protected boolean onLongClick(UItem item, View view, int position, float x, float y) {
++        return false;
++    }
++
++    @Override
++    public void refresh() {
++        if (listView != null && listView.adapter != null) {
++            listView.adapter.update(true);
++        }
++    }
++}
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java b/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
+index d26ff7d..2d3a3b0 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
+@@ -304,6 +304,8 @@ public class ApplicationLoader extends Application {
+             return;
+         }
+ 
++        org.kafgram.KafgramCore.init(applicationContext); // [KAFGRAM]
++
+         // AndroidUtilities must be initialized before FileLog
+         final String helloWorld = AndroidUtilities.getHelloWorld();
+ 
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java b/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+index c4a3632..1472311 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+@@ -26,8 +26,9 @@ public class BuildVars {
+     public static boolean NO_SCOPED_STORAGE = Build.VERSION.SDK_INT <= 29;
+     public static String BUILD_VERSION_STRING = BuildConfig.BUILD_VERSION_STRING;
+ 
+-    public static int APP_ID = 4;
+-    public static String APP_HASH = "014b35b6184100b085b0d0572f9b5103";
++    // [KAFGRAM] your own api_id / api_hash live in org.kafgram.KafSecrets
++    public static int APP_ID = org.kafgram.KafSecrets.API_ID;
++    public static String APP_HASH = org.kafgram.KafSecrets.API_HASH;
+ 
+     // SafetyNet key for Google Identity SDK, set it to empty to disable
+     public static String SAFETYNET_KEY = "AIzaSyDqt8P-7F7CPCseMkOiVRgb1LY8RN1bvH8";
+@@ -41,8 +42,8 @@ public class BuildVars {
+     public static boolean IS_BILLING_UNAVAILABLE = false;
+ 
+     // works only on official app ids, disable on your forks
+-    public static boolean SUPPORTS_PASSKEYS = true;
+-    public static boolean SUPPORTS_FPNV = true;
++    public static boolean SUPPORTS_PASSKEYS = false; // [KAFGRAM] fork
++    public static boolean SUPPORTS_FPNV = false; // [KAFGRAM] fork
+ 
+     static {
+         if (ApplicationLoader.applicationContext != null) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/blur3/drawable/BlurredBackgroundDrawable.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/blur3/drawable/BlurredBackgroundDrawable.java
+index 3bef6ab..15a7e07 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/blur3/drawable/BlurredBackgroundDrawable.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/blur3/drawable/BlurredBackgroundDrawable.java
+@@ -128,6 +128,7 @@ public class BlurredBackgroundDrawable extends GlassDrawable implements Theme.Co
+     }
+ 
+     public BlurredBackgroundDrawable setRadius(float radius) {
++        radius = org.kafgram.KafHooks.glassRadius(radius); // [KAFGRAM]
+         Arrays.fill(boundProps.radii, radius);
+         Arrays.fill(boundProps.shaderRadii, radius);
+         boundProps.build();
+@@ -137,6 +138,10 @@ public class BlurredBackgroundDrawable extends GlassDrawable implements Theme.Co
+     }
+ 
+     public BlurredBackgroundDrawable setRadius(float topLeft, float topRight, float bottomRight, float bottomLeft) {
++        topLeft = org.kafgram.KafHooks.glassRadius(topLeft); // [KAFGRAM]
++        topRight = org.kafgram.KafHooks.glassRadius(topRight);
++        bottomRight = org.kafgram.KafHooks.glassRadius(bottomRight);
++        bottomLeft = org.kafgram.KafHooks.glassRadius(bottomLeft);
+         boundProps.radii[0] = boundProps.radii[1] = topLeft;
+         boundProps.radii[2] = boundProps.radii[3] = topRight;
+         boundProps.radii[4] = boundProps.radii[5] = bottomRight;
+@@ -148,6 +153,10 @@ public class BlurredBackgroundDrawable extends GlassDrawable implements Theme.Co
+     }
+ 
+     public void setRadius(float topLeft, float topRight, float bottomRight, float bottomLeft, boolean forceBottomZero) {
++        topLeft = org.kafgram.KafHooks.glassRadius(topLeft); // [KAFGRAM]
++        topRight = org.kafgram.KafHooks.glassRadius(topRight);
++        bottomRight = org.kafgram.KafHooks.glassRadius(bottomRight);
++        bottomLeft = org.kafgram.KafHooks.glassRadius(bottomLeft);
+         boundProps.radii[0] = boundProps.radii[1] = topLeft;
+         boundProps.radii[2] = boundProps.radii[3] = topRight;
+         boundProps.radii[4] = boundProps.radii[5] = forceBottomZero ? 0 : bottomRight;
+@@ -324,10 +333,10 @@ public class BlurredBackgroundDrawable extends GlassDrawable implements Theme.Co
+             ((BlurredBackgroundColorProviderThemed) colorProvider).updateColors();
+         }
+ 
+-        backgroundColor = colorProvider.getBackgroundColor();
++        backgroundColor = org.kafgram.KafHooks.glassTint(colorProvider.getBackgroundColor()); // [KAFGRAM]
+         shadowColor = colorProvider.getShadowColor();
+-        strokeColorTop = colorProvider.getStrokeColorTop();
+-        strokeColorBottom = colorProvider.getStrokeColorBottom();
++        strokeColorTop = org.kafgram.KafHooks.glassHighlight(colorProvider.getStrokeColorTop()); // [KAFGRAM]
++        strokeColorBottom = org.kafgram.KafHooks.glassHighlight(colorProvider.getStrokeColorBottom()); // [KAFGRAM]
+         // the outline and the shadow may follow the theme too (e.g. compact mode's glass)
+         outlineShadowColor = colorProvider.getOutlineShadowColor();
+         outlineColor = colorProvider.getOutlineColor();
+@@ -1265,7 +1274,7 @@ public class BlurredBackgroundDrawable extends GlassDrawable implements Theme.Co
+             if (liquidGlassEffect != null && Build.VERSION.SDK_INT >= 33) {
+                 final RectF body = boundProps.body;
+                 final int thickness = Math.max(Math.min(
+-                    boundProps.liquidThickness <= 0 ? dp(11) : boundProps.liquidThickness,
++                    org.kafgram.KafHooks.glassThickness(boundProps.liquidThickness <= 0 ? dp(11) : boundProps.liquidThickness), // [KAFGRAM]
+                     (int) (Math.min(body.width(), body.height()) / 5)), 1);
+ 
+                 if (boundProps.hasArrow()) {
+@@ -1285,7 +1294,7 @@ public class BlurredBackgroundDrawable extends GlassDrawable implements Theme.Co
+                     body.left - b.left, body.top - b.top,
+                     boundProps.shaderRadii[0], boundProps.shaderRadii[2], boundProps.shaderRadii[4], boundProps.shaderRadii[6],
+                     thickness,
+-                    boundProps.liquidIntensity,
++                    org.kafgram.KafHooks.glassRefraction(boundProps.liquidIntensity), // [KAFGRAM]
+                     boundProps.liquidIndex,
+                     backgroundColor,
+                     originX - sL, originY - sT,
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
+index 58639ad..335824d 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
+@@ -804,6 +804,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
+         items.add(SettingCell.Factory.of(8, IconBackgroundColors.CYAN.top, IconBackgroundColors.CYAN.bottom, R.drawable.settings_devices, getString(R.string.SettingsDevices), getString(R.string.SettingsDevicesInfo)));
+         items.add(SettingCell.Factory.of(9, IconBackgroundColors.ORANGE_DEEP.top, IconBackgroundColors.ORANGE_DEEP.bottom, R.drawable.settings_power, getString(R.string.SettingsPowerSaving), getString(R.string.SettingsPowerSavingInfo)));
+         items.add(SettingCell.Factory.of(10, IconBackgroundColors.PURPLE.top, IconBackgroundColors.PURPLE.bottom, R.drawable.settings_language, getString(R.string.SettingsLanguage), LocaleController.getCurrentLanguageName()));
++        items.add(SettingCell.Factory.of(40, IconBackgroundColors.BLUE_ALT.top, IconBackgroundColors.BLUE_ALT.bottom, R.drawable.settings_features, getString(R.string.KafgramSettings))); // [KAFGRAM]
+ 
+         items.add(UItem.asShadow(null));
+         if (!walletAbove && getMessagesController().config.walletAvailable.get()) {
+@@ -943,6 +944,9 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
+             case 10:
+                 presentSettingFragment(new LanguageSelectActivity());
+                 break;
++            case 40: // [KAFGRAM]
++                presentSettingFragment(new org.kafgram.ui.KafgramSettingsActivity());
++                break;
+ 
+             case 11:
+                 presentSettingFragment(new PremiumPreviewFragment("settings"));
+diff --git a/TMessagesProj/src/main/java/org/telegram/utils/glass/GlassCaptureSourceCanvas.java b/TMessagesProj/src/main/java/org/telegram/utils/glass/GlassCaptureSourceCanvas.java
+index c454c29..131d3d6 100644
+--- a/TMessagesProj/src/main/java/org/telegram/utils/glass/GlassCaptureSourceCanvas.java
++++ b/TMessagesProj/src/main/java/org/telegram/utils/glass/GlassCaptureSourceCanvas.java
+@@ -411,6 +411,7 @@ public class GlassCaptureSourceCanvas {
+ 
+         private float glassRadius;
+         private float frostedGlassRadius;
++        private int kafBlurGeneration = -1; // [KAFGRAM]
+ 
+         private int glassOffsetX, glassOffsetY;
+         private int frostedGlassOffsetX, frostedGlassOffsetY;
+@@ -420,16 +421,18 @@ public class GlassCaptureSourceCanvas {
+                 int frostedGlassDownsample,
+                 int normalizationDownsample
+         ) {
+-            if (this.glassDownsample != glassDownsample) {
++            final boolean kafBlurChanged = kafBlurGeneration != org.kafgram.KafHooks.glassBlurGeneration(); // [KAFGRAM]
++            kafBlurGeneration = org.kafgram.KafHooks.glassBlurGeneration();
++            if (this.glassDownsample != glassDownsample || kafBlurChanged) {
+                 this.glassDownsample = glassDownsample;
+-                glassRadius = blurRadiusForDownsample(dpf2(7), glassDownsample);
++                glassRadius = blurRadiusForDownsample(dpf2(7) * org.kafgram.KafHooks.glassBlurScale(), glassDownsample);
+                 renderNode.setRenderEffect(RenderEffect.createBlurEffect(
+                         glassRadius, glassRadius, Shader.TileMode.CLAMP));
+             }
+-            if (this.frostedGlassDownsample != frostedGlassDownsample) {
++            if (this.frostedGlassDownsample != frostedGlassDownsample || kafBlurChanged) {
+                 this.frostedGlassDownsample = frostedGlassDownsample;
+                 frostedGlassRadius = blurRadiusForDownsample(
+-                        dpf2(36), frostedGlassDownsample);
++                        dpf2(36) * org.kafgram.KafHooks.glassBlurScale(), frostedGlassDownsample);
+                 renderNodeGlassFrosted.setRenderEffect(RenderEffect.createBlurEffect(
+                         frostedGlassRadius, frostedGlassRadius, Shader.TileMode.CLAMP));
+                 renderNodeFrostedFiltered.setRenderEffect(RenderEffect.createBlurEffect(
+diff --git a/TMessagesProj/src/main/java/org/telegram/utils/glass/GlassEngine.java b/TMessagesProj/src/main/java/org/telegram/utils/glass/GlassEngine.java
+index 493e72d..bf81ca9 100644
+--- a/TMessagesProj/src/main/java/org/telegram/utils/glass/GlassEngine.java
++++ b/TMessagesProj/src/main/java/org/telegram/utils/glass/GlassEngine.java
+@@ -679,6 +679,12 @@ public class GlassEngine {
+         return glassSettings;
+     }
+ 
++    /** [KAFGRAM] Makes every glass drawable rebuild itself (the Kafgram glass parameters changed). */
++    public static void invalidateGlassSettings() {
++        glassSettings = null;
++        checkGlassSettings();
++    }
++
+     /** Changes with the glass settings (LiteMode reports its changes here): a cheap check for drawables drawn by hand. */
+     public static int getGlassSettingsGenerationId() {
+         return glassSettingsGenerationId;
+diff --git a/TMessagesProj/src/main/res/values-ar/strings.xml b/TMessagesProj/src/main/res/values-ar/strings.xml
+index 8b87004..4697a49 100644
+--- a/TMessagesProj/src/main/res/values-ar/strings.xml
++++ b/TMessagesProj/src/main/res/values-ar/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">تيليجرام</string>
+-    <string name="AppNameBeta">(Beta) تيليجرام</string>
++    <string name="AppName">Kafgram</string>
++    <string name="AppNameBeta">Kafgram Beta</string>
+     <string name="LanguageName">العربية</string>
+     <string name="English">الإنجليزية</string>
+     <string name="LanguageNameInEnglish">Arabic</string>
+diff --git a/TMessagesProj/src/main/res/values-de/strings.xml b/TMessagesProj/src/main/res/values-de/strings.xml
+index 9054784..07f3999 100644
+--- a/TMessagesProj/src/main/res/values-de/strings.xml
++++ b/TMessagesProj/src/main/res/values-de/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram Beta</string>
++    <string name="AppName">Kafgram</string>
++    <string name="AppNameBeta">Kafgram Beta</string>
+     <string name="LanguageName">Deutsch</string>
+     <string name="English">Englisch</string>
+     <string name="LanguageNameInEnglish">German</string>
+diff --git a/TMessagesProj/src/main/res/values-es/strings.xml b/TMessagesProj/src/main/res/values-es/strings.xml
+index 4779808..27545d5 100644
+--- a/TMessagesProj/src/main/res/values-es/strings.xml
++++ b/TMessagesProj/src/main/res/values-es/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram Beta</string>
++    <string name="AppName">Kafgram</string>
++    <string name="AppNameBeta">Kafgram Beta</string>
+     <string name="LanguageName">Español</string>
+     <string name="English">Inglés</string>
+     <string name="LanguageNameInEnglish">Spanish</string>
+diff --git a/TMessagesProj/src/main/res/values-it/strings.xml b/TMessagesProj/src/main/res/values-it/strings.xml
+index 3e7688d..5c0af77 100644
+--- a/TMessagesProj/src/main/res/values-it/strings.xml
++++ b/TMessagesProj/src/main/res/values-it/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram Beta</string>
++    <string name="AppName">Kafgram</string>
++    <string name="AppNameBeta">Kafgram Beta</string>
+     <string name="LanguageName">Italiano</string>
+     <string name="English">Inglese</string>
+     <string name="LanguageNameInEnglish">Italian</string>
+diff --git a/TMessagesProj/src/main/res/values-ko/strings.xml b/TMessagesProj/src/main/res/values-ko/strings.xml
+index 6f75e2e..5ae6cc3 100644
+--- a/TMessagesProj/src/main/res/values-ko/strings.xml
++++ b/TMessagesProj/src/main/res/values-ko/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">텔레그램</string>
+-    <string name="AppNameBeta">텔레그램</string>
++    <string name="AppName">Kafgram</string>
++    <string name="AppNameBeta">Kafgram Beta</string>
+     <string name="LanguageName">한국어</string>
+     <string name="English">영어</string>
+     <string name="LanguageNameInEnglish">한국어</string>
+diff --git a/TMessagesProj/src/main/res/values-nl/strings.xml b/TMessagesProj/src/main/res/values-nl/strings.xml
+index f3df87e..5021739 100644
+--- a/TMessagesProj/src/main/res/values-nl/strings.xml
++++ b/TMessagesProj/src/main/res/values-nl/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram-bèta</string>
++    <string name="AppName">Kafgram</string>
++    <string name="AppNameBeta">Kafgram Beta</string>
+     <string name="LanguageName">Nederlands</string>
+     <string name="English">Engels</string>
+     <string name="LanguageNameInEnglish">Dutch</string>
+diff --git a/TMessagesProj/src/main/res/values-pt-rBR/strings.xml b/TMessagesProj/src/main/res/values-pt-rBR/strings.xml
+index 03d0ba3..c933d00 100644
+--- a/TMessagesProj/src/main/res/values-pt-rBR/strings.xml
++++ b/TMessagesProj/src/main/res/values-pt-rBR/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram Beta</string>
++    <string name="AppName">Kafgram</string>
++    <string name="AppNameBeta">Kafgram Beta</string>
+     <string name="LanguageName">Português (Brasil)</string>
+     <string name="English">Inglês</string>
+     <string name="LanguageNameInEnglish">Portuguese (Brazil)</string>
+diff --git a/TMessagesProj/src/main/res/values-ru/kafgram_strings.xml b/TMessagesProj/src/main/res/values-ru/kafgram_strings.xml
+new file mode 100644
+index 0000000..8bfb557
+--- /dev/null
++++ b/TMessagesProj/src/main/res/values-ru/kafgram_strings.xml
+@@ -0,0 +1,18 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="KafgramSettings">Настройки Kafgram</string>
++    <string name="KafgramSettingsInfo">Собственные параметры Kafgram. Новые функции появляются здесь отдельными разделами.</string>
++    <string name="KafGlassHeader">Жидкое стекло</string>
++    <string name="KafGlassEnable">Жидкое стекло</string>
++    <string name="KafGlassEnableInfo">Полупрозрачное стекло с преломлением по краям для шапки, панели ввода, вкладок и меню.</string>
++    <string name="KafGlassNeedsAndroid13">Эффект преломления работает на Android 13 и новее. На старых версиях будет только матовое размытие.</string>
++    <string name="KafGlassRefraction">Преломление</string>
++    <string name="KafGlassLens">Толщина края</string>
++    <string name="KafGlassTint">Непрозрачность подложки</string>
++    <string name="KafGlassTintInfo">Чем меньше значение, тем больше фона видно сквозь стекло. На светлых обоях следите за читаемостью текста.</string>
++    <string name="KafGlassHighlight">Яркость блика</string>
++    <string name="KafGlassBlur">Размытие</string>
++    <string name="KafGlassRadius">Радиус скругления</string>
++    <string name="KafGlassRadiusInfo">Радиус скругления применяется к экранам, открытым после изменения.</string>
++    <string name="KafGlassReset">Сбросить настройки стекла</string>
++</resources>
+diff --git a/TMessagesProj/src/main/res/values-ru/strings.xml b/TMessagesProj/src/main/res/values-ru/strings.xml
+index 24c5629..b261f73 100644
+--- a/TMessagesProj/src/main/res/values-ru/strings.xml
++++ b/TMessagesProj/src/main/res/values-ru/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram Beta</string>
++    <string name="AppName">Kafgram</string>
++    <string name="AppNameBeta">Kafgram Beta</string>
+     <string name="LanguageName">Русский</string>
+     <string name="English">Английский</string>
+     <string name="LanguageNameInEnglish">Russian</string>
+diff --git a/TMessagesProj/src/main/res/values-uk/strings.xml b/TMessagesProj/src/main/res/values-uk/strings.xml
+index d468344..a268c35 100644
+--- a/TMessagesProj/src/main/res/values-uk/strings.xml
++++ b/TMessagesProj/src/main/res/values-uk/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram Beta</string>
++    <string name="AppName">Kafgram</string>
++    <string name="AppNameBeta">Kafgram Beta</string>
+     <string name="LanguageName">Українська</string>
+     <string name="English">Англійська</string>
+     <string name="LanguageNameInEnglish">Ukrainian</string>
+diff --git a/TMessagesProj/src/main/res/values/kafgram_strings.xml b/TMessagesProj/src/main/res/values/kafgram_strings.xml
+new file mode 100644
+index 0000000..9b4c62b
+--- /dev/null
++++ b/TMessagesProj/src/main/res/values/kafgram_strings.xml
+@@ -0,0 +1,18 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="KafgramSettings">Kafgram settings</string>
++    <string name="KafgramSettingsInfo">Your own Kafgram options. New features appear here as sections.</string>
++    <string name="KafGlassHeader">Liquid Glass</string>
++    <string name="KafGlassEnable">Liquid Glass</string>
++    <string name="KafGlassEnableInfo">A translucent glass look with refraction at the edges for the top bar, input bar, tabs and menus.</string>
++    <string name="KafGlassNeedsAndroid13">The refraction effect needs Android 13 or newer. On older versions you get the frosted blur only.</string>
++    <string name="KafGlassRefraction">Refraction</string>
++    <string name="KafGlassLens">Edge thickness</string>
++    <string name="KafGlassTint">Plate opacity</string>
++    <string name="KafGlassTintInfo">Lower values show more of the background through the glass. Keep text readable on bright wallpapers.</string>
++    <string name="KafGlassHighlight">Highlight</string>
++    <string name="KafGlassBlur">Blur</string>
++    <string name="KafGlassRadius">Corner radius</string>
++    <string name="KafGlassRadiusInfo">The corner radius applies to screens opened after the change.</string>
++    <string name="KafGlassReset">Reset glass settings</string>
++</resources>
+diff --git a/TMessagesProj/src/main/res/values/strings.xml b/TMessagesProj/src/main/res/values/strings.xml
+index 9f392de..82cd7b8 100644
+--- a/TMessagesProj/src/main/res/values/strings.xml
++++ b/TMessagesProj/src/main/res/values/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram Beta</string>
++    <string name="AppName">Kafgram</string>
++    <string name="AppNameBeta">Kafgram Beta</string>
+     <string name="LanguageName">English</string>
+     <string name="English">English</string>
+     <string name="LanguageNameInEnglish">English</string>
+diff --git a/gradle.properties b/gradle.properties
+index 342cd5f..2797452 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -15,7 +15,7 @@
+ #Sat Mar 12 05:53:50 MSK 2016
+ APP_VERSION_CODE=7407
+ APP_VERSION_NAME=13.4.4
+-APP_PACKAGE=org.telegram.messenger
++APP_PACKAGE=org.kafgram.messenger
+ IS_PRIVATE=false
+ RELEASE_KEY_PASSWORD=android
+ RELEASE_KEY_ALIAS=androidkey
